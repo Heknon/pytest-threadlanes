@@ -991,6 +991,45 @@ def test_crash_replacement_collection_window_and_no_stuck_lane():
     assert not any(left.values()), f"stuck: lanes hold tests they cannot start: {left}"
     assert mux.tests_finished
 
+
+def dsession_errordown(mux, worker):        # DSession.worker_errordown: KeyError ignored
+    worker.dead = True
+    try:
+        mux.remove_node(worker)
+    except KeyError:
+        pass
+
+
+def test_crash_while_a_replacement_collects_leaves_nothing_assigned_and_unsent():
+    sched = Env(Config())
+    mux = LaneMux(sched, 3, config=SimpleNamespace(pluginmanager=SimpleNamespace(
+        get_plugin=lambda name: SimpleNamespace(handle_crashitem=lambda c, w: None))))
+    sched.numnodes = mux.total_lanes = 9
+    w0, w1, w2 = Worker("gw0"), Worker("gw1"), Worker("gw2")
+    for w in (w0, w1, w2):
+        mux.add_node(w)
+    for w in (w0, w1, w2):
+        mux.add_node_collection(w, IDS)
+    mux.schedule()
+    for _ in range(3):
+        assert step(mux, [w0, w1, w2])
+    dsession_errordown(mux, w1)
+    w3 = Worker("gw3")
+    mux.add_node(w3)                        # replacement for gw1, collecting
+    dsession_errordown(mux, w2)             # gw2 crashes in that window: requeue
+    w4 = Worker("gw4")
+    mux.add_node(w4)
+    for w in (w3, w4):                      # DSession: collectionfinish, then schedule()
+        mux.add_node_collection(w, IDS)
+        if mux.collection_is_completed:
+            mux.schedule()
+    while step(mux, [w0, w3, w4]):
+        pass
+    assert mux.tests_finished
+    for w in (w0, w3, w4):                  # DSession.worker_workerfinished
+        crashitem = mux.remove_node(w)
+        assert not crashitem, (crashitem, w.gateway.id)
+
 """
 
 
@@ -998,6 +1037,9 @@ def test_keep_lanes_fed_waits_for_a_replacement_workers_collection(pytester):
     # After a crash, xdist adds the replacement worker's lanes before their collection
     # arrives. A completion elsewhere in that window made keep_lanes_fed call schedule(),
     # which gave the new lanes work: loadscope raised KeyError (INTERNALERROR), seen in
-    # 10 of 24 crash stress runs. It now waits for the collection, as DSession does.
+    # 10 of 24 crash stress runs. A crash in that window rescheduled onto them too: the
+    # KeyError, which DSession ignores there, left a scope assigned and never sent, and
+    # the worker's clean finish failed DSession's ``assert not crashitem``. The
+    # scheduler now meets a worker's lanes with their collection.
     pytester.makepyfile(test_sim=MUX_SIMULATION)
-    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=1)
+    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=2)

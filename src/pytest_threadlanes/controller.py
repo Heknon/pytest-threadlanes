@@ -129,12 +129,23 @@ class LaneMux:
         return self.inner.has_pending
 
     def add_node(self, wc) -> None:
-        lanes = self.vnodes[wc] = [LaneProxy(wc, i, self) for i in range(self.m)]
-        for v in lanes:
-            self.inner.add_node(v)
+        """A worker is up: its lanes join the scheduler with its collection.
+
+        xdist adds a node at workerready and its collection at collectionfinish. A
+        replacement worker's lanes known to the scheduler in between got work there:
+        after another worker crashed, loadscope's ``remove_node`` rescheduled onto every
+        node, assigned a scope to an uncollected lane, then raised KeyError (no
+        collection yet). DSession's ``worker_errordown`` ignores that KeyError, and the
+        scope stayed assigned and never sent: the worker later finished cleanly and
+        DSession failed ``assert not crashitem``. ``schedule()`` in that window raised
+        the same KeyError (INTERNALERROR). So the scheduler meets a lane only once it
+        can be given work.
+        """
+        self.vnodes[wc] = [LaneProxy(wc, i, self) for i in range(self.m)]
 
     def add_node_collection(self, wc, ids) -> None:
         for v in self.vnodes[wc]:
+            self.inner.add_node(v)
             self.inner.add_node_collection(v, ids)
             v.collected = True
 
@@ -150,16 +161,11 @@ class LaneMux:
         self._keep_fed()
 
     def _keep_fed(self) -> None:
-        """scheduling.keep_lanes_fed over the live lanes; DSession then sees
-        tests_finished as usual and shuts the workers down.
-
-        Not while a worker's lanes are added but not collected (a replacement worker
-        between workerready and collectionfinish): ``schedule()`` would hand them work
-        and loadscope has no collection for them yet (KeyError). DSession calls
-        ``schedule()`` itself once that collection arrives, and this runs again then.
-        """
-        lanes = [v for vs in self.vnodes.values() for v in vs]
-        if self._scheduled and all(v.collected for v in lanes):
+        """scheduling.keep_lanes_fed over the lanes the scheduler knows (collected:
+        see add_node); DSession then sees tests_finished as usual and shuts the
+        workers down."""
+        lanes = [v for vs in self.vnodes.values() for v in vs if v.collected]
+        if self._scheduled:
             keep_lanes_fed(self.inner, lanes)
 
     def remove_node(self, wc):

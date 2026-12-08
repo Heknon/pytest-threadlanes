@@ -15,9 +15,11 @@ Versions follow [semantic versioning](https://semver.org). The version lives in
   loadscope puts the crashed worker's whole workload back, finished scopes too, and the
   replacement's lanes each got one scope holding one remaining test or none: a lane
   cannot start its only test (it waits to learn the next one), and nothing asked for
-  more. Lanes now ask the scheduler again while such a lane exists. In hybrid mode they wait
-  until every lane has its collection (asking while a replacement worker was still
-  collecting raised `KeyError` in loadscope). Plain `-n` is
+  more. Lanes now ask the scheduler again while such a lane exists.
+- Fixed: in hybrid mode, a worker crash while a replacement worker was still collecting
+  could fail the run with INTERNALERROR (`KeyError` in loadscope, or DSession's
+  `assert not crashitem` when the worker later finished). The scheduler now meets a
+  worker's lanes only together with their collection. Plain `-n` is
   unchanged (it hangs the same way: an upstream candidate, CLAUDE.md backlog 8).
 
 ## 0.1.0
