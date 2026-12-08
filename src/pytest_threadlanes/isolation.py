@@ -292,6 +292,7 @@ class _TempPathFactoryRouter:
     def __init__(self, main, in_worker: bool) -> None:
         object.__setattr__(self, "_main", main)
         object.__setattr__(self, "_in_worker", in_worker)
+        object.__setattr__(self, "_lane_factories", [])
 
     def _target(self):
         lane = LANE.get()
@@ -299,11 +300,11 @@ class _TempPathFactoryRouter:
             return self._main
         if lane.tmp_path_factory is None:
             lane.tmp_path_factory = _lane_factory(self._main, lane.gateway.id, self._in_worker)
-            self._created().append(lane.tmp_path_factory)
+            self._lane_factories.append(lane.tmp_path_factory)
         return lane.tmp_path_factory
 
     def _created(self) -> list:
-        return self.__dict__.setdefault("_lane_factories", [])
+        return self._lane_factories
 
     def __getattr__(self, name):
         return getattr(self._target(), name)
@@ -394,10 +395,18 @@ def _lane_config_class(base: type) -> type:
                 raise AttributeError(attr) from None
 
         def set_(self, value):
-            self.__dict__[attr] = value
+            lane = LANE.get()
+            if lane is not None:
+                setattr(lane, attr, value)
+            else:
+                self.__dict__[attr] = value
 
         def delete(self):
-            del self.__dict__[attr]
+            lane = LANE.get()
+            if lane is not None:
+                delattr(lane, attr)
+            else:
+                del self.__dict__[attr]
 
         return property(get, set_, delete)
 
@@ -558,8 +567,11 @@ def _shared(target) -> bool:
 def _held_by_a_module(obj) -> bool:
     """An instance a module global refers to (a settings or client singleton) is shared."""
     for module in list(sys.modules.values()):
+        if module is None:
+            continue
         try:
-            values = list(vars(module).values())
+            d = vars(module)
+            values = d.copy().values() if type(d) is dict else list(d.values())
         except Exception:             # a proxy in sys.modules whose __dict__ raises
             continue
         if any(v is obj for v in values):
@@ -583,6 +595,8 @@ EXEMPT_CALLERS = ("_pytest.unittest", "pytest_cov", "coverage")
 
 
 def _exempt_caller(frame) -> bool:
+    if frame is None:
+        return False
     name = frame.f_globals.get("__name__") or ""
     return any(name == m or name.startswith(m + ".") for m in EXEMPT_CALLERS)
 
@@ -702,9 +716,9 @@ def guard_process_patches(config, is_exclusive):
         def make(original):
             def method(self, dic, name, *args, **kwargs):
                 if _shared_mapping(dic):
-                    name = ("os.environ" if dic is os.environ else "sys.modules" if dic is sys.modules
-                            else "a module-level dict")
-                    check(f"monkeypatch.{verb} of {name}", sys._getframe(1))
+                    label = ("os.environ" if dic is os.environ else "sys.modules" if dic is sys.modules
+                             else "a module-level dict")
+                    check(f"monkeypatch.{verb} of {label}", sys._getframe(1))
                 return original(self, dic, name, *args, **kwargs)
             return method
         return make

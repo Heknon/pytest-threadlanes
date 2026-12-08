@@ -237,8 +237,10 @@ def test_lane_steal_is_all_or_none():
     node = ThreadNode("ln0", {}, setupstate=None, log_handlers={})
     node.send_runtest_some([1, 2, 3, 4])
     node.shutdown()
+    assert node.steal([]) == []
     assert node.steal([2, 4]) == [2, 4]
     assert node.steal([1, 9]) == []          # 9 is not queued: nothing is taken
+    assert node.steal([1, 1]) == []          # only one 1 is queued: all or none
     assert [node.queue.get() for _ in range(3)] == [1, 3, SHUTDOWN]
 
 
@@ -917,7 +919,8 @@ class Worker:
     def __init__(self, gid):
         self.gateway = SimpleNamespace(id=gid, spec=None)
         self.workerinput, self.workerinfo = {}, {}
-        self._shutdown_sent = self.dead = self.closed = self.sends_failed = False
+        self._shutdown_sent = self.dead = self.closed = False
+        self.sends_failed = 0
         self.lanes = {}                     # lane -> [queued indices], shut flag
 
     @property
@@ -930,7 +933,7 @@ class Worker:
     def sendcommand(self, name, **kw):
         assert not self.dead, "sent to a dead worker"
         if self.closed:                     # died; xdist does not know yet (execnet)
-            self.sends_failed = True
+            self.sends_failed += 1
             raise OSError("cannot send (already closed?)")
         if name == "lanes_runtests":
             assert not self.lane(kw["lane"])["shut"], "work after a lane's shutdown"
@@ -1060,7 +1063,35 @@ def test_worker_dies_right_after_a_completion():
     while step(mux, [w0, w2]):
         pass
     assert mux.tests_finished
-    assert w1.sends_failed, "the scenario did not send to the dead worker"
+    assert w1.sends_failed == 1, f"expected 1 failed send before stopping, got {w1.sends_failed}"
+
+
+def test_keep_lanes_fed_handles_many_requeued_finished_scopes():
+    # A crashed worker with > 4*len(nodes)+64 finished scopes requeued must still
+    # drain all finished scopes and finish without stranding a lane.
+    many_scopes = [f"t.py::t[e{e:03d}-{k}]" for e in range(130) for k in range(2)]
+    sched = Env(Config())
+    mux = LaneMux(sched, 2, config=SimpleNamespace(pluginmanager=SimpleNamespace(
+        get_plugin=lambda name: SimpleNamespace(handle_crashitem=lambda c, w: None))))
+    w0, w1 = Worker("gw0"), Worker("gw1")
+    for w in (w0, w1):
+        mux.add_node(w)
+    for w in (w0, w1):
+        mux.add_node_collection(w, many_scopes)
+    mux.schedule()
+    while step(mux, [w1]) and len(sched.workqueue) > 2:
+        pass
+    w1.dead = True
+    mux.remove_node(w1)
+    w2 = Worker("gw2")
+    mux.add_node(w2)
+    mux.add_node_collection(w2, many_scopes)
+    mux.schedule()
+    while step(mux, [w0, w2]):
+        pass
+    left = {w.gateway.id: {n: l["q"] for n, l in w.lanes.items() if l["q"]} for w in (w0, w2)}
+    assert not any(left.values()), f"stuck: {left}"
+    assert mux.tests_finished
 
 """
 
@@ -1075,4 +1106,46 @@ def test_keep_lanes_fed_waits_for_a_replacement_workers_collection(pytester):
     # scheduler now meets a worker's lanes with their collection. And a worker that died
     # just after sending a completion: the send that completion caused failed (OSError).
     pytester.makepyfile(test_sim=MUX_SIMULATION)
-    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=3)
+    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=4)
+
+
+def test_rwlock_exclusive_interrupt_does_not_deadlock_shared():
+    import threading
+
+    from pytest_threadlanes.runner import ReadWriteLock
+
+    rw = ReadWriteLock()
+    entered_wait = threading.Event()
+    real_wait = rw._c.wait
+
+    def interrupting_wait(*args, **kwargs):
+        entered_wait.set()
+        raise KeyboardInterrupt
+
+    rw._c.wait = interrupting_wait
+    with rw.shared():
+        with pytest.raises(KeyboardInterrupt):
+            with rw.exclusive():
+                pass
+    rw._c.wait = real_wait
+    assert entered_wait.is_set()
+    # A second shared acquirer must not deadlock on a leaked _waiting counter.
+    acquired = threading.Event()
+    t = threading.Thread(target=lambda: (rw.shared().__enter__(), acquired.set()))
+    t.start()
+    assert acquired.wait(timeout=2.0), "ReadWriteLock deadlocked after interrupted exclusive()"
+    t.join(timeout=2.0)
+
+
+def test_handle_before_pump_state_acknowledges_item_done():
+    import queue
+    from types import SimpleNamespace
+
+    from pytest_threadlanes.runner import ItemDone, LaneRunner
+
+    runner = object.__new__(LaneRunner)
+    runner._pump_state = None
+    ack = queue.SimpleQueue()
+    node = SimpleNamespace(gateway=SimpleNamespace(id="ln0"))
+    runner._handle(ItemDone(node, 0, "t.py::test_a", 0.01, ack))
+    assert ack.get(timeout=1.0) is None

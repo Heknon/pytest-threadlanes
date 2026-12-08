@@ -66,7 +66,10 @@ def keep_lanes_fed(sched, nodes) -> None:
     whenever a node joins. Repeated while it gives out or shuts down anything.
     ``nodes``: the live lanes; each counts ``outstanding`` and ``sends``.
     """
-    for _ in range(4 * len(nodes) + 64):     # each round hands out a scope or a shutdown
+    collection = getattr(sched, "collection", None)
+    n_items = len(collection) if isinstance(collection, (list, tuple)) else 0
+    limit = max(4 * len(nodes) + 64, n_items + len(nodes) + 64)
+    for _ in range(limit):     # each round hands out a scope or a shutdown
         if not sched.collection_is_completed:
             return
         if not any(n.outstanding <= 1 and not n.shutting_down for n in nodes):

@@ -136,8 +136,9 @@ class ThreadNode:
         indices = list(indices)
         self.sends += 1
         self.outstanding += len(indices)
-        with self.queue.lock() as items:
-            items.extend(indices)
+        if indices:
+            with self.queue.lock() as items:
+                items.extend(indices)
 
     def send_runtest_all(self) -> None:  # used only by --dist each
         raise NotImplementedError("--dist each is not supported by lanes")
@@ -150,14 +151,24 @@ class ThreadNode:
         """Remove the requested items from the queue: all of them, or none if any has
         left it already (it runs now, or is the lane's lookahead), as xdist's worker does.
         Safe from any thread: the lane takes items only under the queue's lock."""
-        requested = set(indices)
+        if not indices:
+            return []
+        requested = collections.Counter(indices)
         with self.queue.lock() as items:
-            stolen = [i for i in items if i in requested]
-            if len(stolen) == len(requested):
-                self.queue.replace(i for i in items if i not in requested)
-            else:
-                stolen = []
-        return stolen
+            present = collections.Counter(i for i in items if i in requested)
+            if any(present[k] < count for k, count in requested.items()):
+                return []
+            stolen = []
+            remaining = []
+            to_take = requested.copy()
+            for i in items:
+                if to_take.get(i, 0) > 0:
+                    to_take[i] -= 1
+                    stolen.append(i)
+                else:
+                    remaining.append(i)
+            self.queue.replace(remaining)
+            return stolen
 
     def shutdown(self) -> None:
         if not self.shutting_down:

@@ -73,17 +73,6 @@ class _LaneStream(io.TextIOBase):
             return None if target is None else target.flush()
         self._real.flush()
 
-    # sys.stdout stands for the redirect target inside a redirect, and for the real stream
-    # otherwise (encoding, seek(), subprocess(stdout=sys.stdout), ...). io.TextIOBase
-    # defines these itself, so __getattr__ would never see them: each is delegated here.
-    def _stream(self, name):
-        redirected, target = self._redirect()
-        if redirected:
-            if target is None:
-                raise io.UnsupportedOperation(name)
-            return target
-        return self._real
-
     # On a lane outside a redirect, sys.stdout is the lane's capture, as pytest's sys
     # capture is: not a tty, and no fd. Handing out the real terminal's fd let output
     # escape the test's report (or vanish, in a hybrid worker) and turned on colours.
@@ -189,20 +178,21 @@ class _LaneBinaryStream:
         if lane is None:
             return self._text._real.buffer.write(b)
         encoding = getattr(self._text._real, "encoding", None) or "utf-8"
+        data = bytes(b)
         redirects = lane.redirects[self._text._attr]
         if redirects:
             target = redirects[-1]
             if target is None:
-                return len(b)
+                return len(data)
             if hasattr(target, "buffer"):
-                return target.buffer.write(b)
-            target.write(bytes(b).decode(getattr(target, "encoding", None) or encoding, "replace"))
-            return len(b)
+                return target.buffer.write(data)
+            target.write(data.decode(getattr(target, "encoding", None) or encoding, "replace"))
+            return len(data)
         decoder = lane.decoders.get(self._text._attr)
         if decoder is None:
             decoder = lane.decoders[self._text._attr] = codecs.getincrementaldecoder(encoding)("replace")
-        getattr(lane, self._text._attr).write(decoder.decode(bytes(b)))
-        return len(b)
+        getattr(lane, self._text._attr).write(decoder.decode(data))
+        return len(data)
 
     def flush(self):
         self._text.flush()
@@ -495,6 +485,7 @@ def per_lane_logging(config):
     lp.caplog_handler = _LogDispatch("caplog", lp.caplog_handler)
     lp.report_handler = _LogDispatch("report", lp.report_handler)
     root = logging.getLogger()
+    original_root_level = root.level
     if lp.log_level is not None:  # pre-lower, so catching_logs() restoring the level is a no-op
         root.setLevel(min(root.level, lp.log_level))
     router = _LogRouter()
@@ -507,6 +498,7 @@ def per_lane_logging(config):
         lp.caplog_handler, lp.report_handler = original
         for lg in _ROUTING["routed"]:
             lg.removeHandler(router)
+        root.setLevel(original_root_level)
         _ROUTING["router"] = None
         _ROUTING["routed"] = []
 
@@ -533,7 +525,7 @@ def _route_nonpropagating_loggers() -> None:
     if router is None:
         return
     with _ROUTING_LOCK:
-        for lg in list(logging.Logger.manager.loggerDict.values()):
+        for lg in logging.Logger.manager.loggerDict.values():
             if isinstance(lg, logging.Logger) and not lg.propagate and router not in lg.handlers:
                 lg.addHandler(router)
                 _ROUTING["routed"].append(lg)

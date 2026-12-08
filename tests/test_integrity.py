@@ -291,3 +291,19 @@ def test_duplicate_items_under_a_scope_scheduler(pytester):
         r = run(pytester, "--keep-duplicates", "test_d.py", "test_d.py", "--lanes", "2", *args, timeout=60)
         out = r.stdout.str()
         assert r.ret == 0 and "integrity check failed" not in out, (args, out[-1500:])
+
+
+def test_stdio_watch_no_false_positive_when_exclusive_restores_stdio():
+    # TOCTOU: if _run() saw sys.stdout replaced while an exclusive test ran, and the
+    # exclusive test finished and restored sys.stdout before _check() ran, _check()
+    # must re-verify sys.stdout and not record a false-positive IntegrityError.
+    from types import SimpleNamespace
+
+    from pytest_threadlanes.integrity import Ledger, StdioWatch
+
+    ledger = Ledger()
+    nodes = [SimpleNamespace(current_item=SimpleNamespace(nodeid=f"t.py::test_{i}")) for i in range(2)]
+    watch = StdioWatch(ledger, nodes, lambda: False)
+    # sys.stdout is already back to watch._expected["stdout"] when _check runs.
+    watch._check(["stdout"])
+    assert ledger.violations == []

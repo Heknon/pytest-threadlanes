@@ -502,3 +502,26 @@ def test_environment_write_by_an_exempt_plugin(pytester):
             exec(CODE, {"__name__": "pytest_cov.engine"})
     """)
     run(pytester, "--lanes", "2", timeout=60).assert_outcomes(passed=1)
+
+
+def test_exempt_setitem_and_delitem_on_shared_dict_preserve_key(pytester):
+    # Regression: mp_item shadowed its `name` parameter with "a module-level dict",
+    # corrupting the key passed to monkeypatch.setitem/delitem when the test was exempt.
+    pytester.makepyfile(cfg="CONFIG = {'endpoint': 'prod'}\n", test_d="""
+        import pytest
+        import cfg
+
+        @pytest.mark.lanes_exclusive
+        def test_setitem_and_delitem(monkeypatch):
+            monkeypatch.setitem(cfg.CONFIG, "endpoint", "stub")
+            assert cfg.CONFIG["endpoint"] == "stub"
+            assert "a module-level dict" not in cfg.CONFIG
+            monkeypatch.delitem(cfg.CONFIG, "endpoint")
+            assert "endpoint" not in cfg.CONFIG
+
+        @pytest.mark.lanes_allow_patches
+        def test_allow_patches_setitem(monkeypatch):
+            monkeypatch.setitem(cfg.CONFIG, "endpoint", "stub2")
+            assert cfg.CONFIG["endpoint"] == "stub2"
+    """)
+    run(pytester, "--lanes", "2", timeout=60).assert_outcomes(passed=2)

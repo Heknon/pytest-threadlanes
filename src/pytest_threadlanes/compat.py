@@ -100,12 +100,15 @@ class _PerLaneDict(dict):
     def __iter__(self): return iter(list(self._store()))
     def __len__(self): return len(self._store())
     def __bool__(self): return bool(self._store())
+    def __eq__(self, other): return self._store() == other
+    def __ne__(self, other): return self._store() != other
     def __repr__(self): return repr(self._store())
     def keys(self): return list(self._store().keys())
     def values(self): return list(self._store().values())
     def items(self): return list(self._store().items())
     def get(self, k, default=None): return self._store().get(k, default)
     def pop(self, k, *default): return self._store().pop(k, *default)
+    def popitem(self): return self._store().popitem()
     def setdefault(self, k, default=None): return self._store().setdefault(k, default)
     def update(self, *args, **kwargs): self._store().update(*args, **kwargs)
     def clear(self): self._store().clear()

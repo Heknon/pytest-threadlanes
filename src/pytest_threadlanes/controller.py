@@ -77,7 +77,8 @@ class LaneProxy:
             self.mux.owner[i] = self
         self.sends += 1
         self.outstanding += len(indices)
-        self._send("lanes_runtests", lane=self.lane, indices=indices)
+        if indices:
+            self._send("lanes_runtests", lane=self.lane, indices=indices)
 
     def _send(self, name, **kwargs) -> None:
         """Send to the worker process; it may have died and xdist not know yet.
@@ -93,7 +94,10 @@ class LaneProxy:
         try:
             self.wc.sendcommand(name, **kwargs)
         except OSError:
-            pass
+            # The worker's channel is broken: every lane in this process is dead, so
+            # stop feeding or stealing for any of them until worker_errordown arrives.
+            for v in self.mux.vnodes.get(self.wc, ()):
+                v._shutting_down = True
 
     def send_runtest_all(self) -> None:
         raise NotImplementedError("--dist each is not supported by lanes")

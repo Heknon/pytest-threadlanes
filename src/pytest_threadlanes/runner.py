@@ -81,6 +81,7 @@ class LaneRunner:
         self.uid = uuid.uuid4().hex
         self.events = queue.SimpleQueue()          # HookCall | ItemDone | Unscheduled, for _pump
         self.stop = threading.Event()              # -x / --maxfail reached
+        self._errors_lock = threading.Lock()
         self.errors: list = []                     # exceptions escaping a lane thread
         self.teardown_errors: list = []            # (lane id, error) from teardown after a stop
         self.exclusive_lock = ReadWriteLock()
@@ -120,7 +121,8 @@ class LaneRunner:
         """Output printed while a file is collected goes into its collect report, as
         pytest's capture does (lanes turn that off). Collection runs before any lane
         starts, so replacing sys.stdout for the process is safe here."""
-        if self.config.getoption("capture") == "no" or not isinstance(collector, pytest.File):
+        if LANE.get() is not None or self.config.getoption("capture") == "no" \
+                or not isinstance(collector, pytest.File):
             return (yield)
         out, err = io.StringIO(), io.StringIO()
         saved = sys.stdout, sys.stderr
@@ -204,13 +206,17 @@ class LaneRunner:
                 self._node_loop(node, items)
             except KeyboardInterrupt as e:  # torn down already (_node_loop)
                 if not self.interrupting:     # raised by the test itself: end the run, as pytest
-                    self.errors.append(e)
+                    self.record_error(e)
             except BaseException as e:  # re-raised on the main thread by _pump
-                self.errors.append(e)
+                self.record_error(e)
 
         t = threading.Thread(target=run, name=f"lane-{node.gateway.id}", daemon=True)
         t.start()
         return t
+
+    def record_error(self, error: BaseException) -> None:
+        with self._errors_lock:
+            self.errors.append(error)
 
     def stopping(self, session) -> bool:
         return self.stop.is_set() or bool(session.shouldfail or session.shouldstop)
@@ -276,18 +282,23 @@ class LaneRunner:
         try:
             node.setupstate.teardown_exact(None)
         except Exception as e:
-            self.teardown_errors.append((node.gateway.id, e))
+            with self._errors_lock:
+                self.teardown_errors.append((node.gateway.id, e))
 
     def report_teardown_errors(self) -> None:
-        for lane_id, error in self.teardown_errors:
+        with self._errors_lock:
+            errors = list(self.teardown_errors)
+            self.teardown_errors.clear()
+        for lane_id, error in errors:
             self._say(f"ERROR tearing down lane {lane_id} after the run stopped: "
                       f"{type(error).__name__}: {error}", red=True)
 
     def _report_after_interrupt(self) -> None:
         """What the lanes hit while being stopped: nothing may vanish silently."""
         self.report_teardown_errors()
-        self.teardown_errors.clear()
-        for error in self.errors:
+        with self._errors_lock:
+            errors = list(self.errors)
+        for error in errors:
             if not isinstance(error, KeyboardInterrupt):
                 self._say(f"ERROR in a lane while stopping: {type(error).__name__}: {error}", red=True)
 
@@ -312,10 +323,12 @@ class LaneRunner:
             raise
         for t in threads:
             t.join()
+        self._flush_held()
         self.report_teardown_errors()
-        self.teardown_errors.clear()
-        if self.errors:
-            raise self.errors[0]
+        with self._errors_lock:
+            first_error = self.errors[0] if self.errors else None
+        if first_error is not None:
+            raise first_error
         self.ledger.raise_if_violated()
 
     def _pump_events(self, threads, sched, session, nodes, on_done, before_replay) -> None:
@@ -341,6 +354,9 @@ class LaneRunner:
         Never leaves a lane waiting for its acknowledgement."""
         st = self._pump_state
         if isinstance(event, HookCall):
+            if st is None:
+                self._replay(event, None)
+                return
             # An exclusive test may redirect fd 1/2 for the process (capfd): output the
             # main thread wrote meanwhile (the reporters') went into the test's capture.
             # Its hook calls are held, in order, and replayed once it is done, as xdist's
@@ -353,21 +369,35 @@ class LaneRunner:
                 self._replay(event, st.before_replay)
             return
         if isinstance(event, Unscheduled):
-            self._unscheduled(event, st.sched, st.nodes)
+            if st is not None and st.sched is not None:
+                self._unscheduled(event, st.sched, st.nodes)
             return
         try:
-            self._item_done(event, st.held, st.sched, st.session, st.nodes, st.on_done, st.before_replay)
+            if st is not None:
+                self._item_done(event, st.held, st.sched, st.session, st.nodes, st.on_done, st.before_replay)
         finally:                                  # even on Ctrl-C: the lane waits for this
             event.ack.put(None)
+
+    def _flush_held(self, alive_ids=()) -> None:
+        """Replay buffered exclusive-test hook calls for lanes that exited without ItemDone."""
+        st = self._pump_state
+        if st is None:
+            return
+        for lane_id in list(st.held):
+            if lane_id in alive_ids:
+                continue
+            for call in st.held.pop(lane_id, ()):
+                self._replay(call, st.before_replay)
 
     def _check_lane_errors(self, nodes) -> None:
         """A lane died: stop the others now, as xdist's controller does on a worker error.
         A KeyboardInterrupt raised by a test interrupts the run, like Ctrl-C."""
-        if not self.errors:
-            return
-        if any(isinstance(e, KeyboardInterrupt) for e in self.errors):
-            self.errors[:] = [e for e in self.errors if not isinstance(e, KeyboardInterrupt)]
-            raise KeyboardInterrupt
+        with self._errors_lock:
+            if not self.errors:
+                return
+            if any(isinstance(e, KeyboardInterrupt) for e in self.errors):
+                self.errors[:] = [e for e in self.errors if not isinstance(e, KeyboardInterrupt)]
+                raise KeyboardInterrupt
         if not self.stop.is_set():
             self.stop.set()
             for n in nodes:
@@ -436,6 +466,7 @@ class LaneRunner:
         except KeyboardInterrupt:
             pass
         left = [(n.gateway.id, n.current_item) for t, n in running.items() if t.is_alive()]
+        self._flush_held(alive_ids={lane_id for lane_id, _ in left})
         for lane_id, item in left:
             where = f"{item.nodeid} was left without teardown" if item is not None \
                 else "its last fixtures were left without teardown"
@@ -593,10 +624,14 @@ class ReadWriteLock:
     def exclusive(self):
         with self._c:
             self._waiting += 1
-            while self._writer or self._readers:
-                self._c.wait()
-            self._waiting -= 1
-            self._writer = True
+            try:
+                while self._writer or self._readers:
+                    self._c.wait()
+                self._writer = True
+            finally:
+                self._waiting -= 1
+                if not self._writer:
+                    self._c.notify_all()
         try:
             yield
         finally:

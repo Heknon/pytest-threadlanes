@@ -65,6 +65,8 @@ class StdioWatch:
 
     def _run(self) -> None:
         while not self._stop.wait(self.INTERVAL):
+            if self._exclusive_active():
+                continue
             replaced = [n for n in self.NAMES if getattr(sys, n) is not self._expected[n]]
             if replaced:
                 self._check(replaced)
@@ -76,6 +78,9 @@ class StdioWatch:
         if len(running) < 2:
             return
         for name in replaced:
+            current = getattr(sys, name)
+            if current is self._expected[name] or self._exclusive_active():
+                continue
             key = (name, tuple(running))
             if key in self._reported:
                 continue
@@ -84,7 +89,7 @@ class StdioWatch:
                         else f"with -s, contextlib.redirect_{name} replaces it for the whole process "
                              f"too: mark those tests lanes_exclusive, or run without -s.")
             self._ledger.violation(
-                f"sys.{name} was replaced (by {type(getattr(sys, name)).__name__}) while these tests "
+                f"sys.{name} was replaced (by {type(current).__name__}) while these tests "
                 f"ran on concurrent lanes: {', '.join(running[:8])}"
                 f"{' ...' if len(running) > 8 else ''}. The other lanes' {name} went to the "
                 f"replacement. Mark the test that replaces it (click's CliRunner, a direct "
@@ -170,10 +175,12 @@ class Ledger:
                                 f"ran {self.done[nodeid]} time(s)")
 
     def raise_if_violated(self) -> None:
-        if not self.violations:
+        with self._lock:
+            violations = list(self.violations)
+        if not violations:
             return
-        shown = self.violations[:_SHOWN]
-        more = len(self.violations) - len(shown)
+        shown = violations[:_SHOWN]
+        more = len(violations) - len(shown)
         lines = "\n".join(f"  - {v}" for v in shown) + (f"\n  ... and {more} more" if more else "")
         raise IntegrityError(
             "pytest-threadlanes integrity check failed: the reports of this run do not match what "

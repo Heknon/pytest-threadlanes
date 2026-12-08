@@ -95,6 +95,8 @@ class SharedStateDetector:
         state: dict = {}
 
         def after_teardown():
+            if "start" not in state:
+                return
             end = self.sources.snapshot()
             self._event(state["start"], end)
             self.collector.add_fixture(label, state["start"], end)
