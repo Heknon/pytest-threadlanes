@@ -50,6 +50,7 @@ class LaneProxy:
         self._shutting_down = False
         self.outstanding = 0      # given and not yet completed or stolen (keep_lanes_fed)
         self.sends = 0
+        self.collected = False    # the scheduler has this lane's collection (add_node_collection)
 
     @property
     def shutting_down(self) -> bool:
@@ -135,6 +136,7 @@ class LaneMux:
     def add_node_collection(self, wc, ids) -> None:
         for v in self.vnodes[wc]:
             self.inner.add_node_collection(v, ids)
+            v.collected = True
 
     def schedule(self) -> None:
         self.inner.schedule()
@@ -149,9 +151,16 @@ class LaneMux:
 
     def _keep_fed(self) -> None:
         """scheduling.keep_lanes_fed over the live lanes; DSession then sees
-        tests_finished as usual and shuts the workers down."""
-        if self._scheduled:
-            keep_lanes_fed(self.inner, [v for lanes in self.vnodes.values() for v in lanes])
+        tests_finished as usual and shuts the workers down.
+
+        Not while a worker's lanes are added but not collected (a replacement worker
+        between workerready and collectionfinish): ``schedule()`` would hand them work
+        and loadscope has no collection for them yet (KeyError). DSession calls
+        ``schedule()`` itself once that collection arrives, and this runs again then.
+        """
+        lanes = [v for vs in self.vnodes.values() for v in vs]
+        if self._scheduled and all(v.collected for v in lanes):
+            keep_lanes_fed(self.inner, lanes)
 
     def remove_node(self, wc):
         """A worker process died: remove all its lanes from the scheduler."""

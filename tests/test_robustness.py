@@ -890,3 +890,114 @@ def test_hybrid_refuses_when_xdist_no_longer_forwards_steal_answers(pytester):
     r = run(pytester, "-n", "2", "--lanes", "2", timeout=60)
     assert r.ret == pytest.ExitCode.USAGE_ERROR
     r.stderr.fnmatch_lines(["*refuses to run*", "*X5*worker_unscheduled*"])
+
+
+#: The hybrid controller (LaneMux) with a real loadscope scheduler and fake workers whose
+#: lanes follow the worker rule. Plain Python, no pytest internals: run in a subprocess
+#: anyway, as every test here.
+MUX_SIMULATION = r"""
+'''Drive the hybrid controller's LaneMux with a real loadscope scheduler and fake workers
+whose lanes follow the worker rule (start a test only once the next one, or a shutdown,
+is known), through a crash, a replacement and its collection window.'''
+from types import SimpleNamespace
+
+from xdist.scheduler import LoadScopeScheduling
+
+from pytest_threadlanes.controller import LaneMux
+
+
+class Config:
+    option = SimpleNamespace(maxschedchunk=None, loadscopereorder=True)
+
+    def getvalue(self, name):
+        return ["2*popen"] if name == "tx" else None
+
+
+class Worker:
+    def __init__(self, gid):
+        self.gateway = SimpleNamespace(id=gid, spec=None)
+        self.workerinput, self.workerinfo = {}, {}
+        self._shutdown_sent = self.dead = False
+        self.lanes = {}                     # lane -> [queued indices], shut flag
+
+    @property
+    def shutting_down(self):
+        return self.dead or self._shutdown_sent
+
+    def lane(self, n):
+        return self.lanes.setdefault(n, {"q": [], "shut": False})
+
+    def sendcommand(self, name, **kw):
+        assert not self.dead, "sent to a dead worker"
+        if name == "lanes_runtests":
+            assert not self.lane(kw["lane"])["shut"], "work after a lane's shutdown"
+            self.lane(kw["lane"])["q"].extend(kw["indices"])
+        elif name == "lanes_shutdown":
+            self.lane(kw["lane"])["shut"] = True
+
+    def shutdown(self):                     # DSession.triggershutdown
+        self._shutdown_sent = True
+        for lane in self.lanes.values():
+            lane["shut"] = True
+
+    def runnable(self):
+        return [(n, l) for n, l in self.lanes.items()
+                if len(l["q"]) >= 2 or (l["q"] and l["shut"])]
+
+
+class Env(LoadScopeScheduling):
+    def _split_scope(self, nodeid):
+        return nodeid.rsplit("[", 1)[1].split("-", 1)[0]
+
+
+IDS = [f"t.py::t[{e}-{k}]" for e in "abcdefghij" for k in range({"a": 1, "b": 3}.get(e, 2))]
+
+
+def step(mux, workers):
+    for w in workers:
+        for n, lane in w.runnable():
+            idx = lane["q"].pop(0)
+            mux.mark_test_complete(w, idx)
+            if mux.tests_finished:
+                for x in workers:
+                    x.shutdown()
+            return True
+    return False
+
+
+def test_crash_replacement_collection_window_and_no_stuck_lane():
+    sched = Env(Config())
+    mux = LaneMux(sched, 3, config=SimpleNamespace(pluginmanager=SimpleNamespace(
+        get_plugin=lambda name: SimpleNamespace(handle_crashitem=lambda c, w: None))))
+    w0, w1 = Worker("gw0"), Worker("gw1")
+    for w in (w0, w1):
+        mux.add_node(w)
+    for w in (w0, w1):
+        mux.add_node_collection(w, IDS)
+    mux.schedule()
+    for _ in range(4):                      # some work done on both, scopes finished
+        assert step(mux, [w0, w1])
+    w1.dead = True                          # gw1 crashes: its whole workload is requeued
+    mux.remove_node(w1)
+    w2 = Worker("gw2")
+    mux.add_node(w2)                        # replacement: added, not yet collected
+    while step(mux, [w0]):                  # completions meanwhile must not schedule gw2
+        pass
+    mux.add_node_collection(w2, IDS)
+    mux.schedule()                          # DSession, at gw2's collectionfinish
+    while step(mux, [w0, w2]):
+        pass
+    left = {w.gateway.id: {n: l["q"] for n, l in w.lanes.items() if l["q"]} for w in (w0, w2)}
+    assert not any(left.values()), f"stuck: lanes hold tests they cannot start: {left}"
+    assert mux.tests_finished
+
+"""
+
+
+def test_keep_lanes_fed_waits_for_a_replacement_workers_collection(pytester):
+    # After a crash, xdist adds the replacement worker's lanes before their collection
+    # arrives. A completion elsewhere in that window made keep_lanes_fed call schedule(),
+    # which gave the new lanes work: loadscope raised KeyError (INTERNALERROR), seen in
+    # 10 of 24 crash stress runs. It now waits for the collection, as DSession does.
+    pytester.makepyfile(test_sim=MUX_SIMULATION)
+    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=1)
