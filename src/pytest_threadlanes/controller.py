@@ -21,7 +21,6 @@ which brings a steal's answer back).
 from __future__ import annotations
 
 import collections
-import contextlib
 import os
 import sys
 from types import SimpleNamespace
@@ -78,21 +77,36 @@ class LaneProxy:
             self.mux.owner[i] = self
         self.sends += 1
         self.outstanding += len(indices)
-        self.wc.sendcommand("lanes_runtests", lane=self.lane, indices=indices)
+        self._send("lanes_runtests", lane=self.lane, indices=indices)
+
+    def _send(self, name, **kwargs) -> None:
+        """Send to the worker process; it may have died and xdist not know yet.
+
+        A worker can die just after one lane's completion was sent: handling that
+        completion gives the lane more work, and the send fails (OSError, seen as
+        INTERNALERROR in crash stress runs; one process with several lanes busy makes
+        it likelier than plain xdist's one test per process). xdist's own
+        ``WorkerController.shutdown`` ignores OSError for the same reason. Its crash
+        handling follows (``worker_errordown``, then ``LaneMux.remove_node``): the
+        scheduler takes back this lane's work, as for any lane of a crashed process.
+        """
+        try:
+            self.wc.sendcommand(name, **kwargs)
+        except OSError:
+            pass
 
     def send_runtest_all(self) -> None:
         raise NotImplementedError("--dist each is not supported by lanes")
 
     def send_steal(self, indices) -> None:
-        self.mux.steals[self.wc].append(self)
-        self.wc.sendcommand("lanes_steal", lane=self.lane, indices=list(indices))
+        self.mux.steals[self.wc].append(self)   # a dead worker's are dropped in remove_node
+        self._send("lanes_steal", lane=self.lane, indices=list(indices))
 
     def shutdown(self) -> None:
         if not self._shutting_down:
             self._shutting_down = True
             if not self.wc.shutting_down:
-                with contextlib.suppress(OSError):
-                    self.wc.sendcommand("lanes_shutdown", lane=self.lane)
+                self._send("lanes_shutdown", lane=self.lane)
 
     def __repr__(self) -> str:
         return f"<LaneProxy {self.gateway.id}>"

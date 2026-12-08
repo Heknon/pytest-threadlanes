@@ -19,7 +19,11 @@ Versions follow [semantic versioning](https://semver.org). The version lives in
 - Fixed: in hybrid mode, a worker crash while a replacement worker was still collecting
   could fail the run with INTERNALERROR (`KeyError` in loadscope, or DSession's
   `assert not crashitem` when the worker later finished). The scheduler now meets a
-  worker's lanes only together with their collection. Plain `-n` is
+  worker's lanes only together with their collection.
+- Fixed: in hybrid mode, a worker that died just after sending a lane's completion could
+  fail the run with INTERNALERROR (`OSError: cannot send`): handling the completion
+  sent that lane more work. The failed send is ignored, as xdist ignores one for
+  `shutdown`; xdist's crash handling then takes the work back. Plain `-n` is
   unchanged (it hangs the same way: an upstream candidate, CLAUDE.md backlog 8).
 
 ## 0.1.0

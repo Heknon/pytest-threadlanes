@@ -917,7 +917,7 @@ class Worker:
     def __init__(self, gid):
         self.gateway = SimpleNamespace(id=gid, spec=None)
         self.workerinput, self.workerinfo = {}, {}
-        self._shutdown_sent = self.dead = False
+        self._shutdown_sent = self.dead = self.closed = self.sends_failed = False
         self.lanes = {}                     # lane -> [queued indices], shut flag
 
     @property
@@ -929,6 +929,9 @@ class Worker:
 
     def sendcommand(self, name, **kw):
         assert not self.dead, "sent to a dead worker"
+        if self.closed:                     # died; xdist does not know yet (execnet)
+            self.sends_failed = True
+            raise OSError("cannot send (already closed?)")
         if name == "lanes_runtests":
             assert not self.lane(kw["lane"])["shut"], "work after a lane's shutdown"
             self.lane(kw["lane"])["q"].extend(kw["indices"])
@@ -951,6 +954,9 @@ class Env(LoadScopeScheduling):
 
 
 IDS = [f"t.py::t[{e}-{k}]" for e in "abcdefghij" for k in range({"a": 1, "b": 3}.get(e, 2))]
+
+
+MANY = [f"t.py::t[e{e:02d}-{k}]" for e in range(40) for k in range(2)]
 
 
 def step(mux, workers):
@@ -1030,6 +1036,32 @@ def test_crash_while_a_replacement_collects_leaves_nothing_assigned_and_unsent()
         crashitem = mux.remove_node(w)
         assert not crashitem, (crashitem, w.gateway.id)
 
+
+def test_worker_dies_right_after_a_completion():
+    sched = Env(Config())
+    mux = LaneMux(sched, 3, config=SimpleNamespace(pluginmanager=SimpleNamespace(
+        get_plugin=lambda name: SimpleNamespace(handle_crashitem=lambda c, w: None))))
+    w0, w1 = Worker("gw0"), Worker("gw1")
+    for w in (w0, w1):
+        mux.add_node(w)
+    for w in (w0, w1):
+        mux.add_node_collection(w, MANY)
+    mux.schedule()
+    assert sched.workqueue                  # completions on gw1 will ask for more
+    w1.closed = True                        # gw1 died after sending these completions
+    for n, lane in list(w1.lanes.items()):
+        while lane["q"]:                    # DSession handles them: sends to gw1 fail
+            mux.mark_test_complete(w1, lane["q"].pop(0))
+    dsession_errordown(mux, w1)             # then its errordown: work is taken back
+    w2 = Worker("gw2")
+    mux.add_node(w2)
+    mux.add_node_collection(w2, MANY)
+    mux.schedule()
+    while step(mux, [w0, w2]):
+        pass
+    assert mux.tests_finished
+    assert w1.sends_failed, "the scenario did not send to the dead worker"
+
 """
 
 
@@ -1040,6 +1072,7 @@ def test_keep_lanes_fed_waits_for_a_replacement_workers_collection(pytester):
     # 10 of 24 crash stress runs. A crash in that window rescheduled onto them too: the
     # KeyError, which DSession ignores there, left a scope assigned and never sent, and
     # the worker's clean finish failed DSession's ``assert not crashitem``. The
-    # scheduler now meets a worker's lanes with their collection.
+    # scheduler now meets a worker's lanes with their collection. And a worker that died
+    # just after sending a completion: the send that completion caused failed (OSError).
     pytester.makepyfile(test_sim=MUX_SIMULATION)
-    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=2)
+    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=3)
