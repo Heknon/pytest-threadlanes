@@ -4,8 +4,9 @@ xdist starts this process and drives it over an execnet channel. We take over
 xdist's worker loop (``WorkerInteractor.pytest_runtestloop``):
 
 * the channel callback receives the controller's ``lanes_runtests`` /
-  ``lanes_shutdown`` commands (sent by ``controller.LaneProxy``) and feeds them
-  to the lanes' queues;
+  ``lanes_steal`` / ``lanes_shutdown`` commands (sent by ``controller.LaneProxy``)
+  and applies them to the lanes' queues; a steal is answered with xdist's own
+  ``unscheduled`` event, from that thread, as xdist's worker answers ``steal``;
 * after each item, we send xdist's normal ``runtest_protocol_complete`` event;
 * reports reach the controller through xdist's own forwarding and serialization,
   which reads ``WorkerInteractor.item_index``, so we set it before each replay.
@@ -56,6 +57,9 @@ class HybridWorkerSession(LaneRunner):
             name, kwargs = cmd
             if name == "lanes_runtests":
                 nodes[kwargs["lane"]].send_runtest_some(kwargs["indices"])
+            elif name == "lanes_steal":   # as xdist's worker: all or none, then "unscheduled"
+                stolen = nodes[kwargs["lane"]].steal(kwargs["indices"])
+                interactor.sendevent("unscheduled", indices=stolen)
             elif name == "lanes_shutdown":
                 nodes[kwargs["lane"]].shutdown()
             elif name == "shutdown":

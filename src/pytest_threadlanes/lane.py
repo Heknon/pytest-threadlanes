@@ -14,12 +14,14 @@ main thread, ``LANE.get()`` is ``None``, and everything behaves as plain pytest.
 """
 from __future__ import annotations
 
+import collections
+import contextlib
 import contextvars
 import io
 import os
 import platform
-import queue
 import sys
+import threading
 import weakref
 from types import SimpleNamespace
 
@@ -35,6 +37,45 @@ class _Gateway:
     def __init__(self, id_: str) -> None:
         self.id = id_
         self.spec = SimpleNamespace(id=id_, popen=False, execmodel="thread")
+
+
+class LaneQueue:
+    """A lane's queue of item indices: xdist's ``TestQueue`` (``xdist.remote``) for threads.
+
+    Like the worker's queue, it can be inspected and changed while its lock is held,
+    which is what a steal does: remove queued items, all or none (``ThreadNode.steal``).
+    """
+
+    def __init__(self) -> None:
+        self._items: collections.deque = collections.deque()
+        self._lock = threading.RLock()
+        self._has_items = threading.Event()
+
+    def get(self):
+        while True:
+            with self.lock() as items:
+                if items:
+                    return items.popleft()
+            self._has_items.wait()
+
+    def put(self, item) -> None:
+        with self.lock() as items:
+            items.append(item)
+
+    def replace(self, iterable) -> None:
+        with self.lock():
+            self._items = collections.deque(iterable)
+
+    @contextlib.contextmanager
+    def lock(self):
+        with self._lock:
+            try:
+                yield self._items
+            finally:
+                if self._items:
+                    self._has_items.set()
+                else:
+                    self._has_items.clear()
 
 
 class ThreadNode:
@@ -55,7 +96,14 @@ class ThreadNode:
 
         # Scheduler-facing: item indices to run, then SHUTDOWN.
         self.shutting_down = False
-        self.queue = queue.SimpleQueue()
+        self.queue = LaneQueue()
+        # What the scheduler gave this lane and has not had back (completed or stolen),
+        # and how often it gave something: scheduling.keep_lanes_fed reads both.
+        self.outstanding = 0
+        self.sends = 0
+        # Single-process mode: called with the indices a steal removed (runner.py posts
+        # them to the main thread, as xdist's worker sends its "unscheduled" event).
+        self.unscheduled = None
 
         # Execution-facing: what a worker process would own.
         self.setupstate = setupstate
@@ -85,14 +133,31 @@ class ThreadNode:
         self.tearing_down = False     # after an exception: not interrupted again (runner.py)
 
     def send_runtest_some(self, indices) -> None:
-        for i in indices:
-            self.queue.put(i)
+        indices = list(indices)
+        self.sends += 1
+        self.outstanding += len(indices)
+        with self.queue.lock() as items:
+            items.extend(indices)
 
     def send_runtest_all(self) -> None:  # used only by --dist each
         raise NotImplementedError("--dist each is not supported by lanes")
 
-    def send_steal(self, indices) -> None:  # used only by --dist worksteal
-        raise NotImplementedError("--dist worksteal is not supported by lanes")
+    def send_steal(self, indices) -> None:
+        """Single-process mode: steal at once, reply through ``unscheduled``."""
+        self.unscheduled(self.steal(indices))
+
+    def steal(self, indices) -> list:
+        """Remove the requested items from the queue: all of them, or none if any has
+        left it already (it runs now, or is the lane's lookahead), as xdist's worker does.
+        Safe from any thread: the lane takes items only under the queue's lock."""
+        requested = set(indices)
+        with self.queue.lock() as items:
+            stolen = [i for i in items if i in requested]
+            if len(stolen) == len(requested):
+                self.queue.replace(i for i in items if i not in requested)
+            else:
+                stolen = []
+        return stolen
 
     def shutdown(self) -> None:
         if not self.shutting_down:

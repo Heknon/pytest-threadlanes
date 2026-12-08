@@ -41,6 +41,7 @@ from .hookrouting import ControllerHookRouter, HookCall
 from .integrity import Ledger, StdioWatch
 from .isolation import isolate_lanes, show_unmatched_warnings_always
 from .lane import LANE, SHUTDOWN, ThreadNode
+from .scheduling import keep_lanes_fed
 
 
 def is_doctest(item) -> bool:
@@ -62,6 +63,14 @@ class ItemDone(NamedTuple):
     ack: queue.SimpleQueue
 
 
+class Unscheduled(NamedTuple):
+    """Single-process mode: a steal took these items back from a lane (xdist's
+    "unscheduled" event); the main thread gives them back to the scheduler."""
+
+    node: ThreadNode
+    indices: list
+
+
 class LaneRunner:
     #: See ControllerHookRouter: False where reports must stay serializable.
     set_report_node = True
@@ -70,7 +79,7 @@ class LaneRunner:
         self.config = config
         self.n = config.getoption("lanes")
         self.uid = uuid.uuid4().hex
-        self.events = queue.SimpleQueue()          # HookCall | ItemDone, consumed by _pump
+        self.events = queue.SimpleQueue()          # HookCall | ItemDone | Unscheduled, for _pump
         self.stop = threading.Event()              # -x / --maxfail reached
         self.errors: list = []                     # exceptions escaping a lane thread
         self.teardown_errors: list = []            # (lane id, error) from teardown after a stop
@@ -150,6 +159,7 @@ class LaneRunner:
         node = ThreadNode(id_, self.lane_workerinput(id_), setupstate=self.lane_state.setupstate(),
                           log_handlers=self.lane_state.log_handlers())
         node.config = self.config                  # as xdist's WorkerController
+        node.unscheduled = lambda indices: self.events.put(Unscheduled(node, indices))
         seed_worker_output(self.config, node.workeroutput)
         self.nodes.append(node)
         return node
@@ -342,6 +352,9 @@ class LaneRunner:
             else:
                 self._replay(event, st.before_replay)
             return
+        if isinstance(event, Unscheduled):
+            self._unscheduled(event, st.sched, st.nodes)
+            return
         try:
             self._item_done(event, st.held, st.sched, st.session, st.nodes, st.on_done, st.before_replay)
         finally:                                  # even on Ctrl-C: the lane waits for this
@@ -366,13 +379,24 @@ class LaneRunner:
         self.ledger.item_done(event.node.gateway.id, event.nodeid)
         if on_done is not None:
             on_done(event.node, event.index, event.duration)
-        if sched is not None:
+        if sched is not None:                   # a hybrid worker's scheduler is the controller's
+            event.node.outstanding -= 1
             sched.mark_test_complete(event.node, event.index, event.duration)
-            if sched.tests_finished:
-                for n in nodes:
-                    n.shutdown()
+            self._after_scheduling(sched, nodes)
         if session.shouldfail or session.shouldstop:
             self.stop.set()
+            for n in nodes:
+                n.shutdown()
+
+    def _unscheduled(self, event, sched, nodes) -> None:
+        """As DSession.worker_unscheduled: the stolen items go back to the scheduler."""
+        event.node.outstanding -= len(event.indices)
+        sched.remove_pending_tests_from_node(event.node, event.indices)
+        self._after_scheduling(sched, nodes)
+
+    def _after_scheduling(self, sched, nodes) -> None:
+        keep_lanes_fed(sched, nodes)
+        if sched.tests_finished:
             for n in nodes:
                 n.shutdown()
 

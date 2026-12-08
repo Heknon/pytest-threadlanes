@@ -59,7 +59,7 @@ def helper():
 """
 
 
-@pytest.mark.parametrize("dist", ["load", "loadscope", "loadfile", "loadgroup"])
+@pytest.mark.parametrize("dist", ["load", "loadscope", "loadfile", "loadgroup", "worksteal"])
 def test_every_outcome_kind_has_parity_under_every_dist_mode(pytester, dist):
     pytester.makeconftest(ALL_OUTCOMES_CONFTEST)
     pytester.makepyfile(test_kinds=ALL_OUTCOMES)

@@ -4,6 +4,20 @@ Versions follow [semantic versioning](https://semver.org). The version lives in
 `pyproject.toml` only; merging a new version into `master` releases it and tags it
 `vX.Y.Z` (see README → Releasing).
 
+## Unreleased
+
+- Work stealing in every mode: `--dist worksteal` (and `--lanes-dist worksteal`), and
+  custom schedulers that steal. A lane's queue is a port of xdist's worker queue; a
+  steal is all or none, and never takes the running test or its lookahead. In hybrid
+  mode a steal is a `lanes_steal` command answered with xdist's own `unscheduled` event
+  (new probe: X5, `DSession.worker_unscheduled`).
+- Fixed: a hybrid run could hang for good after a worker crashed late in the run.
+  loadscope puts the crashed worker's whole workload back, finished scopes too, and the
+  replacement's lanes each got one scope holding one remaining test or none: a lane
+  cannot start its only test (it waits to learn the next one), and nothing asked for
+  more. Lanes now ask the scheduler again while such a lane exists. Plain `-n` is
+  unchanged (it hangs the same way: an upstream candidate, CLAUDE.md backlog 8).
+
 ## 0.1.0
 
 First release.

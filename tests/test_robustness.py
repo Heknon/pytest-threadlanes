@@ -223,12 +223,83 @@ def test_dist_option_is_honoured_in_single_process_mode(pytester):
     r.stdout.fnmatch_lines(["*PASSED*::test_t@g*"])
 
 
-@pytest.mark.parametrize("dist", ["each", "worksteal"])
 @pytest.mark.parametrize("mode", [["--lanes", "2"], ["-n", "2", "--lanes", "2"]], ids=["lanes", "hybrid"])
-def test_unsupported_dist_modes_are_rejected(pytester, mode, dist):
+def test_unsupported_dist_modes_are_rejected(pytester, mode):
     pytester.makepyfile("def test_t(): pass")
-    r = run(pytester, *mode, "--dist", dist, timeout=60)
+    r = run(pytester, *mode, "--dist", "each", timeout=60)
     assert r.ret == pytest.ExitCode.USAGE_ERROR
+
+
+# ---------------------------------------------------------------- work stealing
+def test_lane_steal_is_all_or_none():
+    from pytest_threadlanes.lane import SHUTDOWN, ThreadNode
+
+    node = ThreadNode("ln0", {}, setupstate=None, log_handlers={})
+    node.send_runtest_some([1, 2, 3, 4])
+    node.shutdown()
+    assert node.steal([2, 4]) == [2, 4]
+    assert node.steal([1, 9]) == []          # 9 is not queued: nothing is taken
+    assert [node.queue.get() for _ in range(3)] == [1, 3, SHUTDOWN]
+
+
+STEAL_COUNTING_SCHED = """
+from xdist.scheduler import WorkStealingScheduling
+
+STOLEN = []
+
+class Counting(WorkStealingScheduling):
+    def remove_pending_tests_from_node(self, node, indices):
+        STOLEN.extend(indices)
+        super().remove_pending_tests_from_node(node, indices)
+
+def pytest_xdist_make_scheduler(config, log):
+    return Counting(config, log)
+
+def pytest_sessionfinish(session):
+    if not hasattr(session.config, "workerinput"):
+        print(f"\\nSTOLEN {len(STOLEN)}")
+"""
+
+
+@pytest.mark.parametrize("mode", [["--lanes", "4"], ["-n", "2", "--lanes", "2"]], ids=["lanes", "hybrid"])
+def test_worksteal_moves_queued_tests_to_idle_lanes(pytester, mode):
+    # The slow tests all land in the first lane's share: the other lanes run dry and steal.
+    pytester.makeconftest(STEAL_COUNTING_SCHED)
+    pytester.makepyfile("""
+        import time, pytest
+        @pytest.mark.parametrize("i", range(80))
+        def test_t(i):
+            time.sleep(0.3 if i < 5 else 0.01)
+    """)
+    r = run(pytester, *mode, "-s", timeout=120)
+    r.assert_outcomes(passed=80)
+    stolen = int(next(line for line in r.outlines if line.startswith("STOLEN")).split()[1])
+    assert stolen > 0
+
+
+# ---------------------------------------------------------------- lanes that cannot start
+def test_hybrid_crash_late_in_the_run_does_not_hang(pytester):
+    # A worker crashes after the other worker has run out of work. loadscope puts the
+    # crashed worker's whole workload back (finished scopes too), and its replacement's
+    # lanes get one scope each: one test or none. A lane holding one test cannot start
+    # it (it waits to know the next one), so the run hung with work still queued.
+    pytester.makeconftest(ENV_SCHED)
+    pytester.makepyfile("""
+        import os, time, pathlib, pytest
+        FLAG = pathlib.Path(__file__).parent / "crashed"
+        @pytest.mark.parametrize("e", ["aaa-0"])
+        def test_crash(e):
+            time.sleep(1.5)
+            if not FLAG.exists():
+                FLAG.write_text("x")
+                os._exit(1)
+        @pytest.mark.parametrize("e", [f"env{i:02}-{k}" for i in range(20) for k in range(3)])
+        def test_env(e):
+            time.sleep(0.01)
+    """)
+    r = run(pytester, "-n", "2", "--lanes", "2", timeout=90)
+    r.stdout.fnmatch_lines(["*replacing crashed worker*"])
+    assert r.ret == pytest.ExitCode.TESTS_FAILED      # the crash is reported, the run ends
 
 
 @pytest.mark.parametrize("mode", [["--tx", "2*popen", "--lanes", "2"], ["-n", "auto", "--lanes", "2"],
@@ -672,8 +743,8 @@ def test_lanes_dist_is_refused_in_hybrid_mode(pytester):
 
 def test_subclass_of_an_unsupported_scheduler_is_refused_up_front(pytester):
     pytester.makeconftest("""
-        from xdist.scheduler import WorkStealingScheduling
-        class Mine(WorkStealingScheduling):
+        from xdist.scheduler import EachScheduling
+        class Mine(EachScheduling):
             pass
         def pytest_xdist_make_scheduler(config, log):
             return Mine(config, log)
@@ -804,3 +875,18 @@ def test_scheduler_missing_part_of_the_protocol_is_refused(pytester, mode):
     r = run(pytester, *mode, timeout=60)
     out = r.stdout.str() + r.stderr.str()
     assert r.ret in (pytest.ExitCode.USAGE_ERROR, pytest.ExitCode.INTERNAL_ERROR) and "lacks" in out, out[-1500:]
+
+
+def test_hybrid_refuses_when_xdist_no_longer_forwards_steal_answers(pytester):
+    # X5: a lane steal is answered with xdist's "unscheduled" event, which DSession must
+    # hand to the scheduler. If it no longer does, hybrid mode refuses to start.
+    pytester.makeconftest("""
+        from xdist.dsession import DSession
+        def worker_unscheduled(self, node, indices):
+            pass
+        DSession.worker_unscheduled = worker_unscheduled
+    """)
+    pytester.makepyfile("def test_t(): pass")
+    r = run(pytester, "-n", "2", "--lanes", "2", timeout=60)
+    assert r.ret == pytest.ExitCode.USAGE_ERROR
+    r.stderr.fnmatch_lines(["*refuses to run*", "*X5*worker_unscheduled*"])

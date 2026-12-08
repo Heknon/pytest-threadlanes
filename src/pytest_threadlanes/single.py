@@ -11,7 +11,7 @@ import pytest
 
 from .compat import node_hook_callers
 from .runner import LaneRunner
-from .scheduling import add_group_suffix, builtin_dist, make_scheduler
+from .scheduling import add_group_suffix, builtin_dist, keep_lanes_fed, make_scheduler
 
 
 def _timeout_marked(item) -> bool:
@@ -86,6 +86,7 @@ class SingleProcessSession(LaneRunner):
                 threads.append(self.start(n, items))
             if sched.collection_is_completed:
                 sched.schedule()
+                keep_lanes_fed(sched, nodes)
         except KeyboardInterrupt:           # before the pump: lanes may already run tests
             self._interrupt(threads, nodes[:len(threads)])
             raise

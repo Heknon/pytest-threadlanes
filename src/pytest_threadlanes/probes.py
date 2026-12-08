@@ -7,7 +7,7 @@ than letting lanes run incorrectly. The IDs match the touchpoint tables in
 CLAUDE.md and DESIGN.md.
 
 X1 is also checked on each scheduler instance (``scheduling.make_scheduler``).
-X2 (hybrid worker) is resolved where it is used. X3 and X4 (hybrid controller)
+X2 (hybrid worker) is resolved where it is used. X3, X4 and X5 (hybrid controller)
 are checked by ``check_controller_touchpoints``.
 
 Not probed (a gap carried over from the original single-file plugin): P1
@@ -340,10 +340,26 @@ def _x4_worker_attributes(config):
     return None
 
 
+def _x5_unscheduled(config):
+    # A hybrid worker answers a lane steal with xdist's "unscheduled" event; DSession
+    # dispatches it to worker_unscheduled, which must hand (worker, indices) to the
+    # scheduler (LaneMux.remove_pending_tests_from_node).
+    import inspect
+
+    from xdist.dsession import DSession
+
+    handler = getattr(DSession, "worker_unscheduled", None)
+    if not (callable(handler)
+            and list(inspect.signature(handler).parameters) == ["self", "node", "indices"]
+            and "remove_pending_tests_from_node" in handler.__code__.co_names):
+        return "X5 xdist DSession.worker_unscheduled (answers to lane steals)"
+    return None
+
+
 #: The environment checks are the workers': refuse here, once, rather than in every worker
 #: (each with a traceback, and a run ending "no tests ran"). The workers run the same
 #: interpreter, with the flags the controller passes on (controller.propagate_interpreter_flags).
-CONTROLLER_CHECKS = (_x3_handle_crashitem, _x4_worker_attributes, _faulthandler_timeout,
+CONTROLLER_CHECKS = (_x3_handle_crashitem, _x4_worker_attributes, _x5_unscheduled, _faulthandler_timeout,
                      _warnings, _per_test_global_hooks)
 
 

@@ -65,10 +65,10 @@ Tests in one scope run sequentially, in order, on one lane; different scopes run
 Why `_reschedule`: xdist's loadscope gives a lane (or worker) its next environment as soon as its current one is down to two tests, so that environment waits behind both while other lanes may sit idle. With hour-long tests that is hours. The override waits until one test is left. It cannot wait for zero: a lane, like an xdist worker, starts its last queued test only once it knows what comes next (to decide which fixtures to tear down), so at zero it would never finish. The override behaves the same under plain `-n`. It uses loadscope's private `_reschedule`, `_pending_of` and `assigned_work`; `tests/test_contract.py` runs it verbatim in all three modes, so a change in xdist shows up in `scripts/matrix.sh`.
 
 Without a custom scheduler, choose a built-in one:
-- Single-process mode: `--dist` as with xdist, or `--lanes-dist load|loadscope|loadfile|loadgroup` (default `load`).
+- Single-process mode: `--dist` as with xdist, or `--lanes-dist load|loadscope|loadfile|loadgroup|worksteal` (default `load`).
 - Hybrid mode: xdist's own `--dist`.
 
-`each` and `worksteal` are not supported yet, and are refused at startup. Note that xdist's `worksteal` moves single tests between workers, so it would split an environment's steps across lanes; for environments only a steal of whole, not-yet-started scopes would be safe (backlog 7).
+`each` is not supported, and is refused at startup. Work stealing works in every mode: `--dist worksteal`, and custom schedulers that call `node.send_steal(indices)` and implement `remove_pending_tests_from_node`, as under xdist. As in an xdist worker, a steal takes queued tests all or none, never the running test or the one queued right after it. Note that xdist's `worksteal` moves single tests between lanes, so it would split an environment's steps; for environments, steal only whole, not-yet-started scopes (backlog 6).
 
 ### Options
 
@@ -165,12 +165,12 @@ Doing this touches pytest, pluggy and xdist internals. Each one is a numbered **
 | 5 | `lane.ThreadNode.send_runtest_some` | The scheduler hands item indices to a lane, which puts them on the lane's queue |
 | 6 | `runner.LaneRunner._node_loop` (lane thread) | xdist's worker loop: it takes an item, looks one ahead to learn `nextitem`, and runs `pytest_runtest_protocol` under the exclusivity lock. Captured output becomes report sections (`capture.capture_phase`) |
 | 7 | `hookrouting` → `runner._pump` (main thread) | The routed hooks are queued as `HookCall`s and replayed to reporters. The lane then queues `ItemDone` and waits |
-| 8 | `runner._pump` | Calls `scheduler.mark_test_complete`, which may send more work; stops lanes on `-x`/`--maxfail` or when `tests_finished`; then releases the lane |
+| 8 | `runner._pump` | Calls `scheduler.mark_test_complete`, which may send more work (and `remove_pending_tests_from_node` for a steal's answer); asks the scheduler again while a lane holds one test it cannot start (`keep_lanes_fed`); stops lanes on `-x`/`--maxfail` or when `tests_finished`; then releases the lane |
 | 9 | `single._run_serial` | Exclusive tests run alone on one extra lane, `ln-serial` |
 | 10 | `runner.LaneRunner.pytest_sessionfinish` | Undoes every patch, in reverse order |
 
 **Hybrid (`-n P --lanes M`)** keeps real xdist processes, so crash detection and worker replacement are xdist's own:
-- **Controller** (`controller.py`): `LanesController` wraps whatever scheduler is returned in a `LaneMux`. The scheduler sees P×M `LaneProxy` nodes, while xdist's DSession still sees P workers. `LaneProxy.send_runtest_some` becomes a `lanes_runtests` command to the owning process.
+- **Controller** (`controller.py`): `LanesController` wraps whatever scheduler is returned in a `LaneMux`. The scheduler sees P×M `LaneProxy` nodes, while xdist's DSession still sees P workers. `LaneProxy.send_runtest_some` becomes a `lanes_runtests` command to the owning process, and `send_steal` a `lanes_steal` command, answered with xdist's `unscheduled` event.
 - **Worker** (`worker.py`): `HybridWorkerSession` takes over xdist's worker loop, feeds those commands to M lanes, and after each item sends xdist's normal `runtest_protocol_complete` event. Reports travel through xdist's own serialization, so pytest-cov and pytest-metadata see an ordinary xdist run.
 
 ## Finding your way around

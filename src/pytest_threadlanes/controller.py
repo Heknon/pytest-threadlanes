@@ -9,13 +9,18 @@ detection and worker replacement. We wrap whatever scheduler
 
 ``LaneProxy.send_runtest_some()`` becomes a ``lanes_runtests`` command to the
 worker process (handled in ``worker.py``), and ``mark_test_complete`` is routed
-back to the lane that owns the item.
+back to the lane that owns the item. ``send_steal()`` becomes ``lanes_steal``;
+the worker answers with xdist's ``unscheduled`` event, which DSession hands to
+``LaneMux.remove_pending_tests_from_node`` with the worker, and the mux gives it
+to the lane that was asked (a worker answers its steals in order).
 
-Touchpoints: X3 (``DSession.handle_crashitem``) and X4 (the WorkerController
-attributes that ``LaneProxy`` mirrors).
+Touchpoints: X3 (``DSession.handle_crashitem``), X4 (the WorkerController
+attributes that ``LaneProxy`` mirrors) and X5 (``DSession.worker_unscheduled``,
+which brings a steal's answer back).
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import os
 import sys
@@ -23,7 +28,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from .scheduling import check_scheduler
+from .scheduling import check_scheduler, keep_lanes_fed
 
 
 class LaneProxy:
@@ -43,6 +48,8 @@ class LaneProxy:
         self.workerinput = {**wc.workerinput, "workerid": self.gateway.id,
                             "workercount": mux.total_lanes}
         self._shutting_down = False
+        self.outstanding = 0      # given and not yet completed or stolen (keep_lanes_fed)
+        self.sends = 0
 
     @property
     def shutting_down(self) -> bool:
@@ -68,13 +75,16 @@ class LaneProxy:
         indices = list(indices)
         for i in indices:
             self.mux.owner[i] = self
+        self.sends += 1
+        self.outstanding += len(indices)
         self.wc.sendcommand("lanes_runtests", lane=self.lane, indices=indices)
 
     def send_runtest_all(self) -> None:
         raise NotImplementedError("--dist each is not supported by lanes")
 
     def send_steal(self, indices) -> None:
-        raise NotImplementedError("--dist worksteal is not supported by lanes")
+        self.mux.steals[self.wc].append(self)
+        self.wc.sendcommand("lanes_steal", lane=self.lane, indices=list(indices))
 
     def shutdown(self) -> None:
         if not self._shutting_down:
@@ -96,6 +106,8 @@ class LaneMux:
         self.config = config
         self.vnodes: dict = {}   # WorkerController -> [LaneProxy]
         self.owner: dict = {}    # item index -> LaneProxy that is running it
+        self.steals = collections.defaultdict(collections.deque)  # WorkerController -> asked lanes
+        self._scheduled = False  # DSession's first schedule() has happened
         inner.numnodes = self.total_lanes = inner.numnodes * lanes_per_worker
 
     # --- the DSession-facing surface (every attribute DSession reads) ---
@@ -126,13 +138,25 @@ class LaneMux:
 
     def schedule(self) -> None:
         self.inner.schedule()
+        self._scheduled = True
+        self._keep_fed()
 
     def mark_test_complete(self, wc, item_index, duration=0) -> None:
-        self.inner.mark_test_complete(self.owner[item_index], item_index, duration)
+        lane = self.owner[item_index]
+        lane.outstanding -= 1
+        self.inner.mark_test_complete(lane, item_index, duration)
+        self._keep_fed()
+
+    def _keep_fed(self) -> None:
+        """scheduling.keep_lanes_fed over the live lanes; DSession then sees
+        tests_finished as usual and shuts the workers down."""
+        if self._scheduled:
+            keep_lanes_fed(self.inner, [v for lanes in self.vnodes.values() for v in lanes])
 
     def remove_node(self, wc):
         """A worker process died: remove all its lanes from the scheduler."""
         lanes = self.vnodes.pop(wc)
+        self.steals.pop(wc, None)          # a dead worker answers no steal
         # All of them are dead: mark them first, or removing one lets the scheduler
         # reschedule its tests onto a dead sibling (send fails: INTERNALERROR, run over).
         for v in lanes:
@@ -144,10 +168,15 @@ class LaneMux:
             dsession = self.config.pluginmanager.get_plugin("dsession")
             for c in crashes[1:]:
                 dsession.handle_crashitem(c, wc)                                     # X3
+        self._keep_fed()
         return crashes[0] if crashes else None
 
-    def remove_pending_tests_from_node(self, *a, **k):
-        raise NotImplementedError("--dist worksteal is not supported by lanes")
+    def remove_pending_tests_from_node(self, wc, indices) -> None:
+        """A worker's answer to the oldest steal sent to it (DSession.worker_unscheduled)."""
+        lane = self.steals[wc].popleft()
+        lane.outstanding -= len(indices)
+        self.inner.remove_pending_tests_from_node(lane, indices)
+        self._keep_fed()
 
     def __getattr__(self, name):
         return getattr(self.inner, name)
