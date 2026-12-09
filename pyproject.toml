@@ -1,6 +1,6 @@
 [project]
 name = "pytest-threadlanes"
-version = "0.1.0"           # the only place the version lives; release.yml checks the tag against it
+version = "0.2.0"           # the only place the version lives; release.yml checks the tag against it
 description = "Run pytest-xdist schedulers on thread lanes: in one process, or many processes x many lanes"
 readme = "README.md"
 license = "MIT"

@@ -4,7 +4,7 @@ Versions follow [semantic versioning](https://semver.org). The version lives in
 `pyproject.toml` only; merging a new version into `master` releases it and tags it
 `vX.Y.Z` (see README → Releasing).
 
-## Unreleased
+## 0.2.0
 
 - Work stealing in every mode: `--dist worksteal` (and `--lanes-dist worksteal`), and
   custom schedulers that steal. A lane's queue is a port of xdist's worker queue; a
@@ -22,9 +22,15 @@ Versions follow [semantic versioning](https://semver.org). The version lives in
   worker's lanes only together with their collection.
 - Fixed: in hybrid mode, a worker that died just after sending a lane's completion could
   fail the run with INTERNALERROR (`OSError: cannot send`): handling the completion
-  sent that lane more work. The failed send is ignored, as xdist ignores one for
-  `shutdown`; xdist's crash handling then takes the work back. Plain `-n` is
-  unchanged (it hangs the same way: an upstream candidate, CLAUDE.md backlog 8).
+  sent that lane more work. The failed send is ignored and marks the dead worker's
+  lanes shutting down so no further work or steals are sent to it before xdist's crash
+  handling takes the work back. Plain `-n` is unchanged (it hangs the same way: an
+  upstream candidate, CLAUDE.md backlog 8).
+- Fixed: `monkeypatch.setitem`/`delitem` on shared dicts in `lanes_exclusive` or
+  `lanes_allow_patches` tests corrupted the key name; `ReadWriteLock.exclusive()` could
+  deadlock if interrupted while waiting; `StdioWatch` could false-positive when an
+  exclusive test restored stdio concurrently; hardened error-list locking and early
+  Ctrl-C event handling.
 
 ## 0.1.0
 
