@@ -279,6 +279,28 @@ def test_worksteal_moves_queued_tests_to_idle_lanes(pytester, mode):
     assert stolen > 0
 
 
+def test_hybrid_worksteal_recovers_from_worker_crash(pytester):
+    # Hybrid --dist worksteal with a worker crash mid-run: pending items on the crashed
+    # worker (and any in-flight steal against it) are reclaimed, the replacement joins,
+    # and the remaining tests finish without hanging or INTERNALERROR.
+    pytester.makepyfile("""
+        import os, pathlib, time, pytest
+        FLAG = pathlib.Path(__file__).parent / "crashed"
+        @pytest.mark.parametrize("i", range(60))
+        def test_t(i):
+            if i == 2 and not FLAG.exists():
+                FLAG.write_text("x")
+                time.sleep(0.1)
+                os._exit(1)
+            time.sleep(0.15 if i < 6 else 0.005)
+    """)
+    r = run(pytester, "-n", "2", "--lanes", "2", "--dist", "worksteal", timeout=90)
+    out = r.stdout.str() + r.stderr.str()
+    assert "INTERNALERROR" not in out, out[-1500:]
+    r.stdout.fnmatch_lines(["*replacing crashed worker*"])
+    assert r.ret == pytest.ExitCode.TESTS_FAILED      # the crash is reported, the run ends
+
+
 # ---------------------------------------------------------------- lanes that cannot start
 def test_hybrid_crash_late_in_the_run_does_not_hang(pytester):
     # A worker crashes after the other worker has run out of work. loadscope puts the
@@ -903,7 +925,7 @@ whose lanes follow the worker rule (start a test only once the next one, or a sh
 is known), through a crash, a replacement and its collection window.'''
 from types import SimpleNamespace
 
-from xdist.scheduler import LoadScopeScheduling
+from xdist.scheduler import LoadScopeScheduling, WorkStealingScheduling
 
 from pytest_threadlanes.controller import LaneMux
 
@@ -922,6 +944,7 @@ class Worker:
         self._shutdown_sent = self.dead = self.closed = False
         self.sends_failed = 0
         self.lanes = {}                     # lane -> [queued indices], shut flag
+        self.unscheduled = []               # pending steal answers to deliver to LaneMux
 
     @property
     def shutting_down(self):
@@ -938,6 +961,17 @@ class Worker:
         if name == "lanes_runtests":
             assert not self.lane(kw["lane"])["shut"], "work after a lane's shutdown"
             self.lane(kw["lane"])["q"].extend(kw["indices"])
+        elif name == "lanes_steal":
+            q = self.lane(kw["lane"])["q"]
+            # Items at index 0 (running) and 1 (lookahead) cannot be stolen.
+            stealable = q[2:]
+            requested = set(kw["indices"])
+            if requested.issubset(stealable):
+                stolen = [i for i in stealable if i in requested]
+                q[2:] = [i for i in stealable if i not in requested]
+            else:
+                stolen = []
+            self.unscheduled.append(stolen)
         elif name == "lanes_shutdown":
             self.lane(kw["lane"])["shut"] = True
 
@@ -1093,6 +1127,50 @@ def test_keep_lanes_fed_handles_many_requeued_finished_scopes():
     assert not any(left.values()), f"stuck: {left}"
     assert mux.tests_finished
 
+
+def test_worksteal_worker_dies_on_steal_send():
+    # w0 runs dry and WorkStealingScheduling tries to steal from w1, whose channel just
+    # closed (OSError): _send marks w1's lanes shutting down, errordown reclaims w1's
+    # work and clears the pending steal, w2 replaces w1, and the run finishes cleanly.
+    sched = WorkStealingScheduling(Config())
+    mux = LaneMux(sched, 2, config=SimpleNamespace(pluginmanager=SimpleNamespace(
+        get_plugin=lambda name: SimpleNamespace(handle_crashitem=lambda c, w: None))))
+    w0, w1 = Worker("gw0"), Worker("gw1")
+    for w in (w0, w1):
+        mux.add_node(w)
+    for w in (w0, w1):
+        mux.add_node_collection(w, MANY)
+    mux.schedule()
+    w1.closed = True                        # w1 dies while w0 drains and triggers a steal
+    while True:
+        progressed = False
+        while w0.unscheduled:
+            mux.remove_pending_tests_from_node(w0, w0.unscheduled.pop(0))
+            progressed = True
+        if step(mux, [w0]):
+            progressed = True
+        if not progressed:
+            break
+    assert w1.sends_failed == 1, f"expected 1 failed steal send, got {w1.sends_failed}"
+    assert all(v.shutting_down for v in mux.vnodes[w1])
+    dsession_errordown(mux, w1)             # reclaims w1's work and drops its pending steal
+    assert w1 not in mux.steals
+    w2 = Worker("gw2")
+    mux.add_node(w2)
+    mux.add_node_collection(w2, MANY)
+    mux.schedule()
+    while True:
+        progressed = False
+        for w in (w0, w2):
+            while w.unscheduled:
+                mux.remove_pending_tests_from_node(w, w.unscheduled.pop(0))
+                progressed = True
+        if step(mux, [w0, w2]):
+            progressed = True
+        if not progressed:
+            break
+    assert mux.tests_finished
+
 """
 
 
@@ -1106,7 +1184,7 @@ def test_keep_lanes_fed_waits_for_a_replacement_workers_collection(pytester):
     # scheduler now meets a worker's lanes with their collection. And a worker that died
     # just after sending a completion: the send that completion caused failed (OSError).
     pytester.makepyfile(test_sim=MUX_SIMULATION)
-    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=4)
+    run(pytester, "-p", "no:threadlanes", timeout=60).assert_outcomes(passed=5)
 
 
 def test_rwlock_exclusive_interrupt_does_not_deadlock_shared():
